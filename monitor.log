@@ -1688,3 +1688,8 @@
 {"timestamp":"2026-04-24T12:14:54.407435500+08:00","level":"info","message":"文件事件","data":{"kind":"Deleted","paths":["c:\\pic\\screenshot-20260422-143607.png"]}}
 {"timestamp":"2026-04-24T12:14:54.408397+08:00","level":"info","message":"文件事件","data":{"kind":"Created","paths":["c:\\pic\\screenshot-20260422-143607.png"]}}
 {"timestamp":"2026-04-24T12:14:54.422231900+08:00","level":"info","message":"文件事件","data":{"kind":"Modified","paths":["c:\\pic\\screenshot-20260422-143607.png"]}}
+{"timestamp":"2026-04-24T12:25:01.399609200+08:00","level":"info","message":"配置已加载","data":{"log":{"file":"monitor.log","level":"info"},"watch":{"debounce_ms":100,"directory":"c:/pic","patterns":["*"],"recursive":true}}}
+{"timestamp":"2026-04-24T12:25:01.402568500+08:00","level":"info","message":"开始监控目录","data":{"directory":"c:/pic","patterns":["*"],"recursive":true}}
+{"timestamp":"2026-04-24T12:25:09.813611900+08:00","level":"info","message":"文件事件","data":{"kind":"Modified","paths":["c:\\pic\\screenshot-20260422-143607.png"]}}
+{"timestamp":"2026-04-24T12:25:22.477951800+08:00","level":"info","message":"文件事件","data":{"kind":"Created","paths":["c:\\pic\\新建 文本文档.txt"]}}
+{"timestamp":"2026-04-24T12:25:29.022094100+08:00","level":"info","message":"文件事件","data":{"kind":"Deleted","paths":["c:\\pic\\新建 文本文档.txt"]}}
