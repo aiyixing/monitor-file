@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
-    Help,
+    Help { pretty: bool },
     Config(ConfigCommand),
     Watch(WatchCommand),
 }
@@ -11,6 +11,7 @@ pub enum Command {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigCommand {
     pub config_file: PathBuf,
+    pub pretty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +19,7 @@ pub struct WatchCommand {
     pub directory: PathBuf,
     pub recursive: bool,
     pub patterns: Vec<String>,
+    pub pretty: bool,
 }
 
 impl Default for WatchCommand {
@@ -26,6 +28,7 @@ impl Default for WatchCommand {
             directory: PathBuf::from("."),
             recursive: true,
             patterns: vec!["*".to_string()],
+            pretty: false,
         }
     }
 }
@@ -70,29 +73,49 @@ impl<T> CliResult<T> {
     }
 }
 
-pub fn parse_args(args: &[String]) -> CliResult<Command> {
-    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+fn extract_format_option<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, bool) {
+    let mut filtered = Vec::new();
+    let mut pretty = false;
 
-    if args.is_empty() {
-        return CliResult::success(Command::Watch(WatchCommand::default()));
+    for arg in args {
+        if *arg == "--format" {
+            pretty = true;
+        } else {
+            filtered.push(*arg);
+        }
     }
 
-    match args[0] {
-        "help" => CliResult::success(Command::Help),
+    (filtered, pretty)
+}
+
+pub fn parse_args(args: &[String]) -> CliResult<Command> {
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (filtered_args, pretty) = extract_format_option(&args);
+
+    if filtered_args.is_empty() {
+        let mut cmd = WatchCommand::default();
+        cmd.pretty = pretty;
+        return CliResult::success(Command::Watch(cmd));
+    }
+
+    match filtered_args[0] {
+        "help" => CliResult::success(Command::Help { pretty }),
         "config" => {
-            if args.len() < 2 {
+            if filtered_args.len() < 2 {
                 return CliResult::error("配置文件路径缺失".to_string());
             }
             CliResult::success(Command::Config(ConfigCommand {
-                config_file: PathBuf::from(args[1]),
+                config_file: PathBuf::from(filtered_args[1]),
+                pretty,
             }))
         }
-        _ => parse_watch_command(&args),
+        _ => parse_watch_command(&filtered_args, pretty),
     }
 }
 
-fn parse_watch_command(args: &[&str]) -> CliResult<Command> {
+fn parse_watch_command(args: &[&str], pretty: bool) -> CliResult<Command> {
     let mut cmd = WatchCommand::default();
+    cmd.pretty = pretty;
 
     if args.is_empty() {
         return CliResult::success(Command::Watch(cmd));
@@ -150,6 +173,14 @@ Rust 文件监控 CLI 工具
 6. 显示帮助
    monitor-file help
 
+选项参数:
+  --format    格式化 JSON 输出，使其更易读
+              可以放在任何位置
+  示例: monitor-file --format
+        monitor-file ./src --format
+        monitor-file ./src true *.rs --format
+        monitor-file config monitor-config.toml --format
+
 配置文件格式 (TOML):
 [watch]
 directory = "./src"
@@ -165,6 +196,15 @@ level = "info"
 - 正常事件: {"timestamp":"...","kind":"Modified","paths":["..."]}
 - 错误输出: {"success":false,"error":"错误信息"}
 - 帮助输出: {"success":true,"help":"帮助内容"}
+
+使用 --format 后格式化输出示例:
+{
+  "timestamp": "2024-01-01T00:00:00+08:00",
+  "kind": "Modified",
+  "paths": [
+    "./src/main.rs"
+  ]
+}
 
 日志文件格式 (每行一个 JSON):
 {"timestamp":"...","level":"info","message":"..."}
@@ -202,7 +242,25 @@ mod tests {
         let result = parse_args(&args);
 
         assert!(result.success);
-        assert!(matches!(result.data, Some(Command::Help)));
+        assert!(matches!(result.data, Some(Command::Help { pretty: false })));
+    }
+
+    #[test]
+    fn test_parse_help_with_format() {
+        let args = to_string_vec(&["help", "--format"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        assert!(matches!(result.data, Some(Command::Help { pretty: true })));
+    }
+
+    #[test]
+    fn test_parse_help_with_format_at_start() {
+        let args = to_string_vec(&["--format", "help"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        assert!(matches!(result.data, Some(Command::Help { pretty: true })));
     }
 
     #[test]
@@ -327,5 +385,138 @@ mod tests {
         assert!(help.contains("monitor-file config"));
         assert!(help.contains("配置文件格式"));
         assert!(help.contains("输出格式"));
+        assert!(help.contains("--format"));
+    }
+
+    #[test]
+    fn test_parse_format_option_no_args() {
+        let args = to_string_vec(&["--format"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Watch(cmd)) = result.data {
+            assert_eq!(cmd.directory, PathBuf::from("."));
+            assert!(cmd.recursive);
+            assert_eq!(cmd.patterns, vec!["*".to_string()]);
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Watch command");
+        }
+    }
+
+    #[test]
+    fn test_parse_format_option_with_directory() {
+        let args = to_string_vec(&["./src", "--format"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Watch(cmd)) = result.data {
+            assert_eq!(cmd.directory, PathBuf::from("./src"));
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Watch command");
+        }
+    }
+
+    #[test]
+    fn test_parse_format_option_at_start() {
+        let args = to_string_vec(&["--format", "./src", "true", "*.rs"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Watch(cmd)) = result.data {
+            assert_eq!(cmd.directory, PathBuf::from("./src"));
+            assert!(cmd.recursive);
+            assert_eq!(cmd.patterns, vec!["*.rs".to_string()]);
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Watch command");
+        }
+    }
+
+    #[test]
+    fn test_parse_format_option_at_middle() {
+        let args = to_string_vec(&["./src", "--format", "true", "*.rs"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Watch(cmd)) = result.data {
+            assert_eq!(cmd.directory, PathBuf::from("./src"));
+            assert!(cmd.recursive);
+            assert_eq!(cmd.patterns, vec!["*.rs".to_string()]);
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Watch command");
+        }
+    }
+
+    #[test]
+    fn test_parse_format_option_at_end() {
+        let args = to_string_vec(&["./src", "true", "*.rs", "--format"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Watch(cmd)) = result.data {
+            assert_eq!(cmd.directory, PathBuf::from("./src"));
+            assert!(cmd.recursive);
+            assert_eq!(cmd.patterns, vec!["*.rs".to_string()]);
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Watch command");
+        }
+    }
+
+    #[test]
+    fn test_parse_format_option_with_config() {
+        let args = to_string_vec(&["config", "test-config.toml", "--format"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Config(cmd)) = result.data {
+            assert_eq!(cmd.config_file, PathBuf::from("test-config.toml"));
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Config command");
+        }
+    }
+
+    #[test]
+    fn test_parse_format_option_with_config_at_start() {
+        let args = to_string_vec(&["--format", "config", "test-config.toml"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Config(cmd)) = result.data {
+            assert_eq!(cmd.config_file, PathBuf::from("test-config.toml"));
+            assert!(cmd.pretty);
+        } else {
+            panic!("Expected Config command");
+        }
+    }
+
+    #[test]
+    fn test_pretty_default_false() {
+        let args = to_string_vec(&["./src"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Watch(cmd)) = result.data {
+            assert!(!cmd.pretty);
+        } else {
+            panic!("Expected Watch command");
+        }
+    }
+
+    #[test]
+    fn test_config_pretty_default_false() {
+        let args = to_string_vec(&["config", "test-config.toml"]);
+        let result = parse_args(&args);
+
+        assert!(result.success);
+        if let Some(Command::Config(cmd)) = result.data {
+            assert!(!cmd.pretty);
+        } else {
+            panic!("Expected Config command");
+        }
     }
 }

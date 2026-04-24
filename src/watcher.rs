@@ -1,20 +1,32 @@
 use chrono::Local;
 use glob::Pattern;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use notify_debouncer_mini::{new_debouncer, DebouncedEvent};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum FileEventKind {
     Created,
     Modified,
     Deleted,
     Renamed,
     Other,
+}
+
+impl std::fmt::Display for FileEventKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileEventKind::Created => write!(f, "Created"),
+            FileEventKind::Modified => write!(f, "Modified"),
+            FileEventKind::Deleted => write!(f, "Deleted"),
+            FileEventKind::Renamed => write!(f, "Renamed"),
+            FileEventKind::Other => write!(f, "Other"),
+        }
+    }
 }
 
 impl From<EventKind> for FileEventKind {
@@ -38,22 +50,8 @@ pub struct FileEvent {
     pub attr: Option<String>,
 }
 
-impl From<DebouncedEvent> for FileEvent {
-    fn from(event: DebouncedEvent) -> Self {
-        FileEvent {
-            timestamp: Local::now().to_rfc3339(),
-            kind: match event.kind {
-                notify_debouncer_mini::DebouncedEventKind::Any => FileEventKind::Other,
-                _ => FileEventKind::Other,
-            },
-            paths: vec![event.path],
-            attr: None,
-        }
-    }
-}
-
-impl From<Event> for FileEvent {
-    fn from(event: Event) -> Self {
+impl FileEvent {
+    pub fn from_raw_event(event: Event) -> Self {
         let kind = FileEventKind::from(event.kind);
         let attr_str = format!("{:?}", event.attrs);
         let attr = if attr_str != "EventAttributes" && !attr_str.is_empty() {
@@ -62,12 +60,39 @@ impl From<Event> for FileEvent {
             None
         };
 
+        let normalized_paths: Vec<PathBuf> = event
+            .paths
+            .into_iter()
+            .map(normalize_path)
+            .collect();
+
         FileEvent {
             timestamp: Local::now().to_rfc3339(),
             kind,
-            paths: event.paths,
+            paths: normalized_paths,
             attr,
         }
+    }
+}
+
+fn normalize_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if path.starts_with("/") || path.starts_with("\\") {
+            let path_str = path.to_string_lossy();
+            let normalized = path_str.replace("/", "\\");
+            PathBuf::from(normalized)
+        } else {
+            let path_str = path.to_string_lossy();
+            let normalized = path_str.replace("/", "\\");
+            PathBuf::from(normalized)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let path_str = path.to_string_lossy();
+        let normalized = path_str.replace("\\", "/");
+        PathBuf::from(normalized)
     }
 }
 
@@ -81,6 +106,44 @@ pub enum WatcherError {
     IoError(#[from] std::io::Error),
     #[error("Channel error: {0}")]
     ChannelError(String),
+}
+
+struct EventDeduplicator {
+    debounce_ms: u64,
+    last_events: HashMap<(PathBuf, FileEventKind), Instant>,
+}
+
+impl EventDeduplicator {
+    fn new(debounce_ms: u64) -> Self {
+        Self {
+            debounce_ms,
+            last_events: HashMap::new(),
+        }
+    }
+
+    fn should_emit(&mut self, event: &FileEvent) -> bool {
+        let now = Instant::now();
+        let debounce_duration = Duration::from_millis(self.debounce_ms);
+
+        self.last_events
+            .retain(|_, time| now.duration_since(*time) < debounce_duration);
+
+        for path in &event.paths {
+            let key = (path.clone(), event.kind.clone());
+            if let Some(last_time) = self.last_events.get(&key) {
+                if now.duration_since(*last_time) < debounce_duration {
+                    return false;
+                }
+            }
+        }
+
+        for path in &event.paths {
+            let key = (path.clone(), event.kind.clone());
+            self.last_events.insert(key, now);
+        }
+
+        true
+    }
 }
 
 pub struct FileWatcher {
@@ -134,60 +197,7 @@ impl FileWatcher {
     where
         F: FnMut(FileEvent) + Send + 'static,
     {
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        let mut debouncer = new_debouncer(
-            Duration::from_millis(self.debounce_ms),
-            move |res: Result<Vec<DebouncedEvent>, notify::Error>| match res {
-                Ok(events) => {
-                    for event in events {
-                        let _ = tx.send(event);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Watch error: {:?}", e);
-                }
-            },
-        )?;
-
-        let recursive_mode = if self.recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-
-        debouncer
-            .watcher()
-            .watch(&self.directory, recursive_mode)?;
-
-        self.process_events(rx, callback);
-
-        Ok(())
-    }
-
-    fn process_events<F>(&self, rx: Receiver<DebouncedEvent>, mut callback: F)
-    where
-        F: FnMut(FileEvent),
-    {
-        for event in rx {
-            let file_event: FileEvent = event.clone().into();
-
-            let mut should_process = false;
-            if self.matches_pattern(&event.path) {
-                should_process = true;
-            }
-
-            if should_process {
-                callback(file_event);
-            }
-        }
-    }
-
-    pub fn watch_with_raw_events<F>(&self, mut callback: F) -> Result<(), WatcherError>
-    where
-        F: FnMut(FileEvent) + Send + 'static,
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = channel();
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             match res {
@@ -208,23 +218,32 @@ impl FileWatcher {
 
         watcher.watch(&self.directory, recursive_mode)?;
 
+        self.process_events(rx, callback);
+
+        Ok(())
+    }
+
+    fn process_events<F>(&self, rx: Receiver<Event>, mut callback: F)
+    where
+        F: FnMut(FileEvent),
+    {
+        let mut deduplicator = EventDeduplicator::new(self.debounce_ms);
+
         for event in rx {
-            let file_event: FileEvent = event.clone().into();
+            let file_event = FileEvent::from_raw_event(event);
 
             let mut should_process = false;
-            for path in &event.paths {
+            for path in &file_event.paths {
                 if self.matches_pattern(path) {
                     should_process = true;
                     break;
                 }
             }
 
-            if should_process {
+            if should_process && deduplicator.should_emit(&file_event) {
                 callback(file_event);
             }
         }
-
-        Ok(())
     }
 }
 
@@ -315,5 +334,82 @@ mod tests {
         let result = FileWatcher::new(temp_dir.path().to_path_buf(), true, invalid_pattern, 100);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_deduplicator_should_emit() {
+        let mut deduplicator = EventDeduplicator::new(100);
+
+        let event1 = FileEvent {
+            timestamp: "2024-01-01T00:00:00+00:00".to_string(),
+            kind: FileEventKind::Modified,
+            paths: vec![PathBuf::from("test.rs")],
+            attr: None,
+        };
+
+        let event2 = FileEvent {
+            timestamp: "2024-01-01T00:00:00+00:00".to_string(),
+            kind: FileEventKind::Modified,
+            paths: vec![PathBuf::from("test.rs")],
+            attr: None,
+        };
+
+        assert!(deduplicator.should_emit(&event1));
+        assert!(!deduplicator.should_emit(&event2));
+    }
+
+    #[test]
+    fn test_deduplicator_different_kinds() {
+        let mut deduplicator = EventDeduplicator::new(100);
+
+        let event1 = FileEvent {
+            timestamp: "2024-01-01T00:00:00+00:00".to_string(),
+            kind: FileEventKind::Created,
+            paths: vec![PathBuf::from("test.rs")],
+            attr: None,
+        };
+
+        let event2 = FileEvent {
+            timestamp: "2024-01-01T00:00:00+00:00".to_string(),
+            kind: FileEventKind::Modified,
+            paths: vec![PathBuf::from("test.rs")],
+            attr: None,
+        };
+
+        assert!(deduplicator.should_emit(&event1));
+        assert!(deduplicator.should_emit(&event2));
+    }
+
+    #[test]
+    fn test_normalize_path_windows() {
+        #[cfg(windows)]
+        {
+            let path = PathBuf::from("c:/pic\\test.png");
+            let normalized = normalize_path(path);
+            let path_str = normalized.to_string_lossy();
+            assert!(!path_str.contains("/"));
+            assert!(path_str.contains("\\"));
+        }
+    }
+
+    #[test]
+    fn test_normalize_path_unix() {
+        #[cfg(not(windows))]
+        {
+            let path = PathBuf::from("/home\\user/test.txt");
+            let normalized = normalize_path(path);
+            let path_str = normalized.to_string_lossy();
+            assert!(!path_str.contains("\\"));
+            assert!(path_str.contains("/"));
+        }
+    }
+
+    #[test]
+    fn test_file_event_kind_display() {
+        assert_eq!(FileEventKind::Created.to_string(), "Created");
+        assert_eq!(FileEventKind::Modified.to_string(), "Modified");
+        assert_eq!(FileEventKind::Deleted.to_string(), "Deleted");
+        assert_eq!(FileEventKind::Renamed.to_string(), "Renamed");
+        assert_eq!(FileEventKind::Other.to_string(), "Other");
     }
 }
